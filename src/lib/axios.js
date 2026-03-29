@@ -1,5 +1,6 @@
 import axios from "axios";
 import { BASE_URL } from "../config";
+import useAuthStore from "../store/AuthStore";
 
 const api = axios.create({
   baseURL: BASE_URL,
@@ -48,19 +49,16 @@ api.interceptors.response.use(
             const { accessToken, refreshToken: newRefreshToken } =
               response.data;
 
-            // Save new tokens
-            localStorage.setItem("accessToken", accessToken);
-            localStorage.setItem("refreshToken", newRefreshToken);
+            // Update store and localStorage
+            useAuthStore.getState().setAuth(accessToken, newRefreshToken);
 
             // Retry original request with new token
             originalRequest.headers["Authorization"] = `Bearer ${accessToken}`;
             return axios(originalRequest);
           }
         } catch (refreshError) {
-          // If refresh fails, clear tokens and redirect to login
-          localStorage.removeItem("accessToken");
-          localStorage.removeItem("refreshToken");
-          window.location.href = "/login";
+          // If refresh fails, clear tokens and let App handle redirect via state change
+          useAuthStore.getState().logout();
           return Promise.reject(refreshError);
         }
       }
@@ -68,9 +66,7 @@ api.interceptors.response.use(
 
     // If not 401 or refresh failed, just reject the error
     if (error.response && error.response.status === 401) {
-      localStorage.removeItem("accessToken");
-      localStorage.removeItem("refreshToken");
-      window.location.href = "/login";
+      useAuthStore.getState().logout();
     }
 
     return Promise.reject(error);

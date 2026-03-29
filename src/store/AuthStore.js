@@ -56,6 +56,19 @@ const useAuthStore = create(
                 localStorage.removeItem("refreshToken")
                 set({ user: null, accessToken: null, refreshToken: null, isAuthenticated: false })
             },
+
+            setAuth: (accessToken, refreshToken, user = null) => {
+                if (accessToken) {
+                    localStorage.setItem("accessToken", accessToken)
+                    localStorage.setItem("refreshToken", refreshToken)
+                }
+                set((state) => ({ 
+                    accessToken, 
+                    refreshToken, 
+                    user: user || state.user, 
+                    isAuthenticated: !!accessToken 
+                }))
+            },
         }),
         {
             name: "auth-storage",
