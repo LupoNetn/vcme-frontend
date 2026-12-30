@@ -1,379 +1,463 @@
+import { BASE_URL } from "../config";
 import useCallStore from "../store/CallStore";
 import useVideoStore from "../store/VideoStore";
 import useWebsocketStore from "../store/WebsocketStore";
 
+// Mesh peer manager: one RTCPeerConnection per remote participant, keyed by
+// peer id. Calls are capped at 8 people, so each browser holds at most 7
+// peer connections and uploads its stream to each of them.
+//
+// Who offers: the person who just joined offers to everyone already in the
+// room (see initiator_res). People already in the room only answer, which
+// keeps both sides from offering at the same time.
+
+const peers = new Map(); // peerId -> peer entry (see createPeerEntry)
+
+// ---------------------------------------------------------------------------
+// Local media
+// ---------------------------------------------------------------------------
+
+// Returns the camera/mic stream, or null if the user denied access (or has
+// no camera/mic). Callers must handle null: the user can still join the
+// call, they just will not be seen or heard.
 export const setUpLocalMedia = async () => {
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: true,
-      audio: true,
-    });
-    return stream;
-  } catch (error) {
-    console.error("getUserMedia error:", error);
-  }
+    try {
+        return await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: true,
+        });
+    } catch (error) {
+        console.error("Could not access camera/microphone:", error);
+        return null;
+    }
 };
 
+// Returns the screen stream, or null if the user cancelled the picker.
 export const setUpScreenMedia = async () => {
-  try {
-    const screen = await navigator.mediaDevices.getDisplayMedia({
-      video: true,
-    })
-    return screen
-  } catch (error) {
-    
-  }
-}
-
-// ─────────────────────────────────────────────────────────────
-// FIX #1: Replaced unreliable free OpenRelay TURN with
-//         Metered.ca's free STUN + a set of well-known public
-//         STUN servers as the first line of defence, and use
-//         Metered TURN credentials that are actually live.
-//
-//         IMPORTANT FOR PRODUCTION: signed up for a free account
-//         at https://www.metered.ca/tools/openrelay/ 
-//         Free tier gives 50 GB/mo — more than enough to start.
-//
-//         Alternative: drop in Twilio TURN credentials via
-//         their free trial (https://www.twilio.com/try-twilio).
-// ─────────────────────────────────────────────────────────────
-const METERED_API_KEY = import.meta.env.VITE_METERED_API_KEY || "";
-
-// Fetch short-lived TURN credentials from Metered if an API key is
-// provided, otherwise fall back to the static (less reliable) config.
-let cachedIceServers = null;
-let cacheExpiry = 0;
-
-const getIceServers = async () => {
-  // Return cached servers if still fresh (credentials last 1 day; we
-  // refresh every 12 h to stay safe)
-  if (cachedIceServers && Date.now() < cacheExpiry) {
-    return cachedIceServers;
-  }
-
-  if (METERED_API_KEY) {
     try {
-      const res = await fetch(
-        `https://vcme.metered.live/api/v1/turn/credentials?apiKey=${METERED_API_KEY}`
-      );
-      if (res.ok) {
-        const servers = await res.json();
-        cachedIceServers = servers;
-        cacheExpiry = Date.now() + 12 * 60 * 60 * 1000; // 12 hours
-        console.log(" Fetched fresh TURN credentials from Metered");
-        return servers;
-      }
-    } catch (e) {
-      console.warn("  Could not fetch Metered TURN credentials, falling back to static config", e);
+        return await navigator.mediaDevices.getDisplayMedia({ video: true });
+    } catch (error) {
+        console.error("Could not start screen share:", error);
+        return null;
     }
-  }
+};
 
-  // ── Static fallback (works without a Metered account) ──────────
-  // These are multiple STUN servers (free, reliable) + a backup TURN
-  // from Metered's open relay. The open relay is rate-limited but
-  // better than nothing while you set up a proper account.
-  const fallback = [
+// ---------------------------------------------------------------------------
+// ICE servers (STUN/TURN)
+// ---------------------------------------------------------------------------
+
+// Fallback only, used when the backend has no TURN configured (503) or the
+// request fails. The openrelay entries are Metered's public demo relay with
+// public demo credentials — fine as a last resort, not a production TURN.
+// Real credentials come from the backend endpoint below; no API keys belong
+// in this repo.
+const FALLBACK_ICE_SERVERS = [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
     { urls: "stun:stun2.l.google.com:19302" },
     { urls: "stun:stun3.l.google.com:19302" },
     { urls: "stun:stun4.l.google.com:19302" },
-    { urls: "stun:stun.relay.metered.ca:80" },
     {
-      urls: "turn:standard.relay.metered.ca:80",
-      username: "openrelayproject",
-      credential: "openrelayproject",
+        urls: "turn:standard.relay.metered.ca:80",
+        username: "openrelayproject",
+        credential: "openrelayproject",
     },
     {
-      urls: "turn:standard.relay.metered.ca:80?transport=tcp",
-      username: "openrelayproject",
-      credential: "openrelayproject",
+        urls: "turn:standard.relay.metered.ca:80?transport=tcp",
+        username: "openrelayproject",
+        credential: "openrelayproject",
     },
     {
-      urls: "turn:standard.relay.metered.ca:443",
-      username: "openrelayproject",
-      credential: "openrelayproject",
+        urls: "turn:standard.relay.metered.ca:443",
+        username: "openrelayproject",
+        credential: "openrelayproject",
     },
     {
-      urls: "turns:standard.relay.metered.ca:443?transport=tcp",
-      username: "openrelayproject",
-      credential: "openrelayproject",
+        urls: "turns:standard.relay.metered.ca:443?transport=tcp",
+        username: "openrelayproject",
+        credential: "openrelayproject",
     },
-  ];
+];
 
-  cachedIceServers = fallback;
-  cacheExpiry = Date.now() + 60 * 60 * 1000; // 1 hour for fallback
-  return fallback;
-};
+// One fetch per call, shared by every peer connection created during it.
+let iceServersPromise = null;
 
-// ─────────────────────────────────────────────────────────────
-// FIX #2: Stop using a module-level singleton RTCPeerConnection.
-//         Instead, keep a mutable reference so resetPeerConnection
-//         truly replaces it without leaving dangling event handlers.
-// ─────────────────────────────────────────────────────────────
-let pc = null; // the live RTCPeerConnection
-let candidateQueue = [];
-let isRemoteDescriptionSet = false;
-let iceRestartTimeout = null;
-
-// ─────────────────────────────────────────────────────────────
-// Internal helpers
-// ─────────────────────────────────────────────────────────────
-const addLocalTracks = () => {
-  const localStream = useVideoStore.getState().localStream;
-  if (!localStream || !pc) return;
-
-  localStream.getTracks().forEach((track) => {
-    const alreadyAdded = pc.getSenders().some((s) => s.track === track);
-    if (!alreadyAdded) {
-      console.log("Adding local track:", track.kind);
-      pc.addTrack(track, localStream);
-    }
-  });
-};
-
-const processQueuedCandidates = async () => {
-  console.log(`  Processing ${candidateQueue.length} queued ICE candidates`);
-  while (candidateQueue.length > 0) {
-    const candidate = candidateQueue.shift();
+const fetchIceServers = async () => {
     try {
-      await pc.addIceCandidate(new RTCIceCandidate(candidate));
-    } catch (e) {
-      console.warn("  Failed to add queued ICE candidate:", e);
+        const token = localStorage.getItem("accessToken");
+        const res = await fetch(`${BASE_URL}/turn/credentials`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (res.ok) {
+            const servers = await res.json();
+            if (Array.isArray(servers) && servers.length > 0) {
+                return servers;
+            }
+        }
+        console.warn(
+            `TURN credentials unavailable (status ${res.status}), using fallback ICE servers`
+        );
+    } catch (error) {
+        console.warn("Could not fetch TURN credentials, using fallback ICE servers", error);
     }
-  }
+    return FALLBACK_ICE_SERVERS;
 };
 
-// ─────────────────────────────────────────────────────────────
-// FIX #3: Centralise peer-event wiring so every new RTCPeer
-//         Connection (after a reset) gets the same handlers.
-// ─────────────────────────────────────────────────────────────
-const wireEvents = (connection) => {
-  connection.ontrack = (event) => {
-    const [remoteStream] = event.streams;
-    console.log(" RECEIVED REMOTE STREAM:", remoteStream.id);
-    useVideoStore.getState().setRemoteStream(remoteStream);
-  };
-
-  connection.onicecandidate = (event) => {
-    if (event.candidate) {
-      const callId = useCallStore.getState().currentCall;
-      const targetId = useCallStore.getState().targetUserId;
-      console.log(` Sending ICE candidate [${event.candidate.type}] to:`, targetId);
-      useWebsocketStore.getState().send({
-        event_type: "ice_candidate",
-        payload: {
-          call_id: callId,
-          target_id: targetId,
-          data: event.candidate,
-        },
-      });
-    } else {
-      console.log(" All ICE candidates gathered");
+const getIceServers = () => {
+    if (!iceServersPromise) {
+        iceServersPromise = fetchIceServers();
     }
-  };
+    return iceServersPromise;
+};
 
-  // ── FIX #3: Proper ICE restart ─────────────────────────────
-  // restartIce() alone is not enough — you must also renegotiate
-  // (create + send a new offer). We do that here automatically.
-  connection.oniceconnectionstatechange = () => {
-    const state = connection.iceConnectionState;
-    console.log(" ICE state:", state);
+// ---------------------------------------------------------------------------
+// Peer entries
+// ---------------------------------------------------------------------------
 
-    clearTimeout(iceRestartTimeout);
+const createPeerEntry = (peerId, callId) => ({
+    peerId,
+    callId,
+    pc: null,
+    pcPromise: null,
+    candidateQueue: [],
+    remoteDescriptionSet: false,
+    iceRestartTimer: null,
+    makingOffer: false,
+    closed: false,
+});
 
-    if (state === "failed") {
-      console.error(" ICE failed — restarting in 2 s");
-      iceRestartTimeout = setTimeout(async () => {
-        // Only restart if this is still the active connection
-        if (connection !== pc) return;
+const sendSignal = (eventType, callId, targetId, data) => {
+    useWebsocketStore.getState().send({
+        event_type: eventType,
+        payload: { call_id: callId, target_id: targetId, data },
+    });
+};
+
+const addLocalTracks = (pc) => {
+    const { localStream, screenStream } = useVideoStore.getState();
+    const audioTrack = localStream?.getAudioTracks()[0] || null;
+    // While sharing, peers get the screen instead of the camera. Someone
+    // joining mid-share should see the screen right away.
+    const videoTrack =
+        screenStream?.getVideoTracks()[0] ||
+        localStream?.getVideoTracks()[0] ||
+        null;
+    const videoStream = screenStream || localStream;
+
+    if (audioTrack) {
+        pc.addTrack(audioTrack, localStream);
+    } else {
+        // No mic (permission denied): still receive the other side.
+        pc.addTransceiver("audio", { direction: "recvonly" });
+    }
+
+    if (videoTrack) {
+        pc.addTrack(videoTrack, videoStream);
+    } else {
+        pc.addTransceiver("video", { direction: "recvonly" });
+    }
+};
+
+const flushCandidateQueue = async (entry) => {
+    while (entry.candidateQueue.length > 0 && entry.pc && !entry.closed) {
+        const candidate = entry.candidateQueue.shift();
+        try {
+            await entry.pc.addIceCandidate(new RTCIceCandidate(candidate));
+        } catch (error) {
+            console.warn(`Could not add queued ICE candidate for ${entry.peerId}:`, error);
+        }
+    }
+};
+
+const scheduleIceRestart = (entry) => {
+    clearTimeout(entry.iceRestartTimer);
+    entry.iceRestartTimer = setTimeout(async () => {
+        const pc = entry.pc;
+        if (!pc || entry.closed || peers.get(entry.peerId) !== entry) return;
+        if (pc.iceConnectionState !== "failed" && pc.iceConnectionState !== "disconnected") {
+            return;
+        }
+        if (pc.signalingState !== "stable" || entry.makingOffer) return;
 
         try {
-          connection.restartIce();
-          // Re-offer so the new ICE credentials are exchanged
-          const offer = await connection.createOffer({ iceRestart: true });
-          await connection.setLocalDescription(offer);
-
-          const callId = useCallStore.getState().currentCall;
-          const targetId = useCallStore.getState().targetUserId;
-
-          if (callId && targetId) {
-            useWebsocketStore.getState().send({
-              event_type: "offer",
-              payload: { call_id: callId, target_id: targetId, data: offer },
-            });
-            console.log(" ICE restart offer sent to:", targetId);
-          }
-        } catch (e) {
-          console.error("ICE restart failed:", e);
+            console.warn(`Restarting ICE for peer ${entry.peerId}`);
+            pc.restartIce();
+            entry.makingOffer = true;
+            const offer = await pc.createOffer({ iceRestart: true });
+            await pc.setLocalDescription(offer);
+            sendSignal("offer", entry.callId, entry.peerId, offer);
+        } catch (error) {
+            console.error(`ICE restart failed for peer ${entry.peerId}:`, error);
+        } finally {
+            entry.makingOffer = false;
         }
-      }, 2000);
-    }
-
-    if (state === "disconnected") {
-      // Give it 5 s to self-heal before escalating to a restart
-      iceRestartTimeout = setTimeout(() => {
-        if (connection.iceConnectionState === "disconnected") {
-          console.warn("  Still disconnected after 5 s, triggering ICE restart");
-          connection.dispatchEvent(new Event("iceconnectionstatechange")); // re-run handler
-        }
-      }, 5000);
-    }
-
-    if (state === "connected" || state === "completed") {
-      console.log(" ICE connection established!");
-    }
-  };
-
-  connection.onconnectionstatechange = () => {
-    console.log(" Connection state:", connection.connectionState);
-  };
-
-  connection.onsignalingstatechange = () => {
-    console.log(" Signaling state:", connection.signalingState);
-  };
+    }, 2000);
 };
 
-// ─────────────────────────────────────────────────────────────
+const wirePeerEvents = (entry) => {
+    const pc = entry.pc;
+
+    pc.ontrack = (event) => {
+        const stream = event.streams[0] || new MediaStream([event.track]);
+        useVideoStore.getState().setRemoteStream(entry.peerId, stream);
+    };
+
+    pc.onicecandidate = (event) => {
+        if (event.candidate) {
+            const callId = entry.callId || useCallStore.getState().currentCall;
+            sendSignal("ice_candidate", callId, entry.peerId, event.candidate);
+        }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+        const state = pc.iceConnectionState;
+        if (state === "failed") {
+            scheduleIceRestart(entry);
+        } else if (state === "disconnected") {
+            // Often heals on its own; restart only if it stays down.
+            clearTimeout(entry.iceRestartTimer);
+            entry.iceRestartTimer = setTimeout(() => {
+                if (pc.iceConnectionState === "disconnected") {
+                    scheduleIceRestart(entry);
+                }
+            }, 5000);
+        } else if (state === "connected" || state === "completed") {
+            clearTimeout(entry.iceRestartTimer);
+        }
+    };
+};
+
+// Get the entry for a peer, creating the RTCPeerConnection if needed.
+// Candidates can arrive before the offer/answer that creates the peer, so
+// an entry may exist as a placeholder holding only a candidate queue.
+const ensurePeer = (peerId, callId) => {
+    let entry = peers.get(peerId);
+    if (!entry) {
+        entry = createPeerEntry(peerId, callId);
+        peers.set(peerId, entry);
+    }
+    if (callId) entry.callId = callId;
+
+    if (!entry.pcPromise) {
+        entry.pcPromise = (async () => {
+            const iceServers = await getIceServers();
+            const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 10 });
+            if (entry.closed) {
+                pc.close();
+                return pc;
+            }
+            entry.pc = pc;
+            wirePeerEvents(entry);
+            addLocalTracks(pc);
+            startSpeakingDetection();
+            return pc;
+        })();
+    }
+    return entry;
+};
+
+// ---------------------------------------------------------------------------
+// Speaking detection
+// ---------------------------------------------------------------------------
+
+let speakingInterval = null;
+let lastSpeakingPeers = {};
+
+const pollSpeakingPeers = async () => {
+    const speaking = {};
+    await Promise.all(
+        [...peers.values()].map(async (entry) => {
+            if (!entry.pc || entry.closed) return;
+            try {
+                const stats = await entry.pc.getStats();
+                stats.forEach((report) => {
+                    if (
+                        report.type === "inbound-rtp" &&
+                        report.kind === "audio" &&
+                        typeof report.audioLevel === "number" &&
+                        report.audioLevel > 0.05
+                    ) {
+                        speaking[entry.peerId] = true;
+                    }
+                });
+            } catch {
+                // Peer closed mid-poll; nothing to mark.
+            }
+        })
+    );
+
+    const changed =
+        Object.keys(speaking).length !== Object.keys(lastSpeakingPeers).length ||
+        Object.keys(speaking).some((id) => !lastSpeakingPeers[id]);
+    if (changed) {
+        lastSpeakingPeers = speaking;
+        useCallStore.getState().setSpeakingPeers(speaking);
+    }
+};
+
+const startSpeakingDetection = () => {
+    if (speakingInterval) return;
+    speakingInterval = setInterval(pollSpeakingPeers, 500);
+};
+
+const stopSpeakingDetectionIfIdle = () => {
+    const hasLivePeer = [...peers.values()].some((entry) => entry.pc && !entry.closed);
+    if (!hasLivePeer && speakingInterval) {
+        clearInterval(speakingInterval);
+        speakingInterval = null;
+        lastSpeakingPeers = {};
+        useCallStore.getState().setSpeakingPeers({});
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Public API
-// ─────────────────────────────────────────────────────────────
+// ---------------------------------------------------------------------------
 
-/** Call this once on app start (or lazily before the first offer) */
-export const initPeerConnection = async () => {
-  const iceServers = await getIceServers();
-  const rtcConfig = { iceServers, iceCandidatePoolSize: 10 };
+export const getPeerIds = () => [...peers.keys()];
 
-  if (pc) {
-    pc.close();
-  }
+// Offer to one peer. The newcomer calls this for everyone already in the
+// room; existing participants never offer to a newcomer.
+export const connectToPeer = async (peerId, callId) => {
+    if (!peerId) return;
+    const entry = ensurePeer(peerId, callId);
+    const pc = await entry.pcPromise;
+    if (entry.closed || entry.makingOffer) return;
+    if (pc.signalingState !== "stable") return;
 
-  pc = new RTCPeerConnection(rtcConfig);
-  candidateQueue = [];
-  isRemoteDescriptionSet = false;
-  wireEvents(pc);
-  console.log(" RTCPeerConnection created");
-  return pc;
+    try {
+        entry.makingOffer = true;
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        sendSignal("offer", callId, peerId, offer);
+    } catch (error) {
+        console.error(`Could not create offer for peer ${peerId}:`, error);
+    } finally {
+        entry.makingOffer = false;
+    }
 };
 
+export const handleRemoteOffer = async (peerId, callId, offer) => {
+    if (!peerId || !offer) return;
+    const entry = ensurePeer(peerId, callId);
+    const pc = await entry.pcPromise;
+    if (entry.closed) return;
 
-// export const getVideoSenders = () => {
-//   if(!pc) {
-//     return null
-//   }
-//   const videoSenders = pc.getSenders().find(sender => sender.track.kind === "video")
-//   return videoSenders;
-// }
+    try {
+        // Glare: both sides offered at once (can happen on an ICE restart).
+        // Roll our offer back and answer theirs instead.
+        if (pc.signalingState === "have-local-offer") {
+            await pc.setLocalDescription({ type: "rollback" });
+        }
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+        entry.remoteDescriptionSet = true;
+        await flushCandidateQueue(entry);
 
-export const replaceTracks = (screenTrack) => {
-  if (!pc) return
-  const sender = pc.getSenders().find(
-  sender => sender.track?.kind === "video"
-)
-
-if(sender) {
-  sender.replaceTrack(screenTrack)
-}
-}
-
-
-export const createOffer = async () => {
-  if (!pc) await initPeerConnection();
-  addLocalTracks();
-
-  try {
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    console.log(" Created and set local offer");
-    return offer;
-  } catch (error) {
-    console.error(" Error creating offer:", error);
-  }
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        sendSignal("answer", callId, peerId, answer);
+    } catch (error) {
+        console.error(`Could not answer offer from peer ${peerId}:`, error);
+    }
 };
 
-export const createAnswer = async (offer) => {
-  if (!pc) await initPeerConnection();
-  addLocalTracks();
-
-  try {
-    await pc.setRemoteDescription(new RTCSessionDescription(offer));
-    isRemoteDescriptionSet = true;
-    console.log(" Set remote offer, creating answer...");
-
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-
-    await processQueuedCandidates();
-    return answer;
-  } catch (error) {
-    console.error(" Error creating answer:", error);
-  }
-};
-
-export const handleAnswer = async (answer) => {
-  if (!pc) return;
-
-  try {
-    // Guard against setting remote description when signalingState is wrong
+export const handleRemoteAnswer = async (peerId, answer) => {
+    const entry = peers.get(peerId);
+    if (!entry || !answer) return;
+    const pc = await entry.pcPromise;
+    if (entry.closed) return;
     if (pc.signalingState !== "have-local-offer") {
-      console.warn(
-        `  Ignoring answer in unexpected signaling state: ${pc.signalingState}`
-      );
-      return;
+        console.warn(
+            `Ignoring answer from ${peerId} in signaling state ${pc.signalingState}`
+        );
+        return;
     }
-    await pc.setRemoteDescription(new RTCSessionDescription(answer));
-    isRemoteDescriptionSet = true;
-    console.log(" Remote answer set successfully");
 
-    await processQueuedCandidates();
-  } catch (error) {
-    console.error(" Error setting remote answer:", error);
-  }
-};
-
-export const addIceCandidate = async (candidate) => {
-  if (!candidate) return;
-
-  if (!isRemoteDescriptionSet || !pc) {
-    console.log(" Queuing ICE candidate (remote desc not set yet)");
-    candidateQueue.push(candidate);
-    return;
-  }
-
-  try {
-    await pc.addIceCandidate(new RTCIceCandidate(candidate));
-  } catch (error) {
-    // Benign error when connection is already closed
-    if (!error.message.includes("closed")) {
-      console.error(" Error adding ICE candidate:", error);
+    try {
+        await pc.setRemoteDescription(new RTCSessionDescription(answer));
+        entry.remoteDescriptionSet = true;
+        await flushCandidateQueue(entry);
+    } catch (error) {
+        console.error(`Could not apply answer from peer ${peerId}:`, error);
     }
-  }
 };
 
-export const resetPeerConnection = () => {
-  console.log(" Resetting peer connection");
-  clearTimeout(iceRestartTimeout);
+export const addIceCandidate = async (peerId, candidate) => {
+    if (!peerId || !candidate) return;
+    const entry = ensurePeer(peerId, useCallStore.getState().currentCall);
 
-  if (pc) {
-    // Remove all event handlers before closing to prevent stale callbacks
-    pc.ontrack = null;
-    pc.onicecandidate = null;
-    pc.oniceconnectionstatechange = null;
-    pc.onconnectionstatechange = null;
-    pc.onsignalingstatechange = null;
-    pc.close();
-    pc = null;
-  }
+    if (!entry.pc || !entry.remoteDescriptionSet) {
+        entry.candidateQueue.push(candidate);
+        return;
+    }
 
-  candidateQueue = [];
-  isRemoteDescriptionSet = false;
-  cachedIceServers = null; // force a fresh credential fetch on next call
+    try {
+        await entry.pc.addIceCandidate(new RTCIceCandidate(candidate));
+    } catch (error) {
+        if (!error.message?.includes("closed")) {
+            console.warn(`Could not add ICE candidate for ${peerId}:`, error);
+        }
+    }
 };
 
-// Expose for debugging in the browser console:  window.__vcme_pc
+export const closePeer = (peerId) => {
+    const entry = peers.get(peerId);
+    if (!entry) return;
+    entry.closed = true;
+    clearTimeout(entry.iceRestartTimer);
+    if (entry.pc) {
+        entry.pc.ontrack = null;
+        entry.pc.onicecandidate = null;
+        entry.pc.oniceconnectionstatechange = null;
+        entry.pc.close();
+        entry.pc = null;
+    }
+    peers.delete(peerId);
+    useVideoStore.getState().removeRemoteStream(peerId);
+    stopSpeakingDetectionIfIdle();
+};
+
+export const closeAllPeers = () => {
+    [...peers.keys()].forEach((peerId) => closePeer(peerId));
+    if (speakingInterval) {
+        clearInterval(speakingInterval);
+        speakingInterval = null;
+    }
+    lastSpeakingPeers = {};
+    useCallStore.getState().setSpeakingPeers({});
+    // Fresh TURN credentials next call; they are short-lived.
+    iceServersPromise = null;
+};
+
+// Swap the outgoing video track on every peer connection: camera -> screen,
+// screen -> camera, or front camera -> back camera. No renegotiation needed.
+export const replaceVideoTrack = async (track) => {
+    if (!track) return;
+    await Promise.all(
+        [...peers.values()].map(async (entry) => {
+            if (!entry.pc || entry.closed) return;
+            const sender =
+                entry.pc.getSenders().find((s) => s.track?.kind === "video") ||
+                entry.pc
+                    .getTransceivers()
+                    .find((t) => t.receiver.track?.kind === "video")?.sender;
+            if (!sender) return;
+            try {
+                await sender.replaceTrack(track);
+            } catch (error) {
+                console.error(
+                    `Could not replace video track for peer ${entry.peerId}:`,
+                    error
+                );
+            }
+        })
+    );
+};
+
+// Handy in the browser console while debugging a call: window.__vcme_peers
 if (typeof window !== "undefined") {
-  Object.defineProperty(window, "__vcme_pc", {
-    get: () => pc,
-    configurable: true,
-  });
+    Object.defineProperty(window, "__vcme_peers", {
+        get: () => peers,
+        configurable: true,
+    });
 }

@@ -9,7 +9,6 @@ const WaitingRoom = () => {
     const params = useParams();
     const callId = params['*'];
     const navigate = useNavigate();
-    const isWaitingRoom = useCallStore((state) => state.isWaitingRoom);
     const setIsWaitingRoom = useCallStore((state) => state.setIsWaitingRoom);
     const setCurrentCall = useCallStore((state) => state.setCurrentCall);
     const send = useWebsocketStore((state) => state.send);
@@ -34,7 +33,7 @@ const WaitingRoom = () => {
     useEffect(() => {
         setIsWaitingRoom(true);
         setCurrentCall(callId);
-    }, [callId]);
+    }, [callId, setCurrentCall, setIsWaitingRoom]);
 
     return (
         <div className="min-h-screen bg-[#0f172a] flex flex-col items-center justify-center p-6 bg-[radial-gradient(circle_at_top_right,_var(--tw-gradient-stops))] from-indigo-900/20 via-[#0f172a] to-[#0f172a]">

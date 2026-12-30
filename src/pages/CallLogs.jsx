@@ -5,7 +5,7 @@ import useAuthStore from '../store/AuthStore';
 import useCall from '../hooks/useCall';
 
 const CallLogs = () => {
-  const { fetchCallLogs, isLoading } = useCall();
+  const { fetchCallLogs } = useCall();
   const user = useAuthStore((state) => state.user);
   const callLogs = useCallStore((state) => state.callLogs);
   const [searchTerm, setSearchTerm] = useState('');
@@ -14,7 +14,7 @@ const CallLogs = () => {
     if (user?.id) {
         fetchCallLogs(user.id);
     }
-  }, [user?.id]);
+  }, [user?.id, fetchCallLogs]);
 
   // Filter logs based on search
   const filteredLogs = callLogs.filter(log => 

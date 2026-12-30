@@ -22,7 +22,7 @@ const Home = () => {
     if (user?.id) {
       listCalls(user.id);
     }
-  }, [user?.id]);
+  }, [user?.id, listCalls]);
 
   const copyToClipboard = (link) => {
     navigator.clipboard.writeText(`${window.location.origin}/call/${link}`);
@@ -87,7 +87,8 @@ const Home = () => {
               Welcome Back
             </h1>
             <p className="text-slate-400">
-              Manage your virtual meetings and active sessions
+              Group video calls for up to 8 people. Start one, share the link,
+              and let people in as they arrive.
             </p>
           </div>
           {userCalls.length > 0 && (
@@ -108,7 +109,7 @@ const Home = () => {
         <section className="bg-slate-900/40 backdrop-blur-xl border border-white/5 p-8 rounded-[32px] shadow-2xl">
           <div className="max-w-3xl mx-auto space-y-6 text-center">
               <h2 className="text-2xl font-bold text-white">Join a Meeting</h2>
-              <p className="text-slate-400 text-sm">Enter a call link or ID to join an existing session</p>
+              <p className="text-slate-400 text-sm">Paste a call link to join. Calls hold up to 8 people, host included.</p>
               
               <div className="flex flex-col md:flex-row gap-4 items-stretch">
                   <div className="flex-1 relative group">
