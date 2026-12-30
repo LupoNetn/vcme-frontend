@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useCallback, useState } from "react"
 import api from "../lib/axios"
 import {toast} from "react-hot-toast"
 import useCallStore from "../store/CallStore"
@@ -9,7 +9,7 @@ const useCall = () => {
     const [isLoading, setIsLoading] = useState(false)
     const [error, setError] = useState(null)
     
-    const listCalls = async (hostId) => {
+    const listCalls = useCallback(async (hostId) => {
         try {
             setIsLoading(true)
             setError(null)
@@ -27,9 +27,9 @@ const useCall = () => {
         } finally {
             setIsLoading(false)
         }
-    }
+    }, [])
 
-    const createCallLink = async (data) => {
+    const createCallLink = useCallback(async (data) => {
         const { title, description, host_id } = data
         try {
             setIsLoading(true)
@@ -62,9 +62,9 @@ const useCall = () => {
             toast.error(error.response?.data?.error || "Failed to create call")
             throw error
         }
-    }
+    }, [listCalls])
 
-    const findCallByLink = async (link) => {
+    const findCallByLink = useCallback(async (link) => {
         try {
             setIsLoading(true)
             const res = await api.get(`/calls/link/${link}`)
@@ -75,9 +75,9 @@ const useCall = () => {
         } finally {
             setIsLoading(false)
         }
-    }
+    }, [])
 
-    const endCall = async (data) => {
+    const endCall = useCallback(async (data) => {
         const {user_id, call_id,participant_count,call_title,participant,time,duration} = data
         try {
             setIsLoading(true)
@@ -99,9 +99,9 @@ const useCall = () => {
             toast.error(error.response?.data?.error || "Failed to end call")
            }
         
-    }
+    }, [])
 
-    const fetchCallLogs = async (userId) => {
+    const fetchCallLogs = useCallback(async (userId) => {
         try {
             setIsLoading(true)
             setError(null)
@@ -116,7 +116,7 @@ const useCall = () => {
         } finally {
             setIsLoading(false)
         }
-    }
+    }, [])
     
     return {
         createCallLink,

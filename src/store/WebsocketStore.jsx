@@ -2,7 +2,7 @@ import React from "react"
 import { create } from "zustand"
 import { toast } from "react-hot-toast"
 import { Loader2, CheckCircle2, XCircle, Bell, LogIn, LogOut } from "lucide-react"
-import { handleAcceptedIntoRoom, handleHostJoinedRoom, handleLeftRoom, handleNewParticipantRequest, handleWaitingRoom, handleDeclinedFromRoom, handleInitiatorRes, handleAnswer, handleOffer, handleIceCandidate, handleCallTerminated, handleParticipantLeft, handleEmojiReceived, handleChatMessageReceived } from "../lib/websocketHandlers"
+import { handleAcceptedIntoRoom, handleHostJoinedRoom, handleLeftRoom, handleNewParticipant, handleNewParticipantRequest, handleWaitingRoom, handleDeclinedFromRoom, handleInitiatorRes, handleAnswer, handleOffer, handleIceCandidate, handleCallTerminated, handleMediaStateChanged, handleParticipantLeft, handleEmojiReceived, handleChatMessageReceived } from "../lib/websocketHandlers"
 import { WS_URL } from "../config"
 
 
@@ -29,31 +29,40 @@ const useWebsocketStore = create((set,get) => ({
 
 
         ws.onmessage = (event) => {
-            const data = JSON.parse(event.data)
-            console.log("Received message from websocket", data)
+            let data
+            try {
+                data = JSON.parse(event.data)
+            } catch {
+                console.error("Received a websocket message that was not JSON")
+                return
+            }
 
             // Dynamic notifications for incoming events
             switch (data.EventType) {
                 case "waiting_room":
-                    toast.success("Joined waiting room. Waiting for host...", { 
+                    toast.success("You're in the waiting room. The host will let you in.", {
                         id: "waiting_room",
                         icon: <LogIn className="w-4 h-4 text-emerald-500" />
                     })
                     handleWaitingRoom(data.Payload)
                     break;
                 case "host_joined_room":
-                    toast.success("Host joined! Starting session...", { 
+                    toast.success("Your call is live. Share the link to invite people.", {
                         id: "host_join",
                         icon: <CheckCircle2 className="w-4 h-4 text-emerald-500" />
                     })
                     handleHostJoinedRoom(data.Payload)
                     break;
                 case "accepted_into_room":
-                    toast.success("Host admitted you! Joining now...", { 
+                    toast.success("The host let you in. You're in the call.", {
                         id: "accepted",
                         icon: <CheckCircle2 className="w-4 h-4 text-emerald-500" />
                     })
                     handleAcceptedIntoRoom(data.Payload)
+                    break;
+                case "new_participant":
+                    // The handler toasts with the person's name.
+                    handleNewParticipant(data.Payload)
                     break;
                 case "new_participant_request":
                     toast(`${data.Payload.client_name || "Someone"} is waiting in the lobby`, { 
@@ -96,11 +105,11 @@ const useWebsocketStore = create((set,get) => ({
                     handleCallTerminated(data.Payload)
                     break;
                 case "participant_left":
-                    toast(`Participant left the call`, { 
-                        id: "participant_left",
-                        icon: <LogOut className="w-4 h-4 text-slate-500" />
-                    })
+                    // The handler toasts with the person's name, if known.
                     handleParticipantLeft(data.Payload)
+                    break;
+                case "media_state_changed":
+                    handleMediaStateChanged(data.Payload)
                     break;
                 case "emoji_received":
                     handleEmojiReceived(data.Payload)
@@ -141,7 +150,7 @@ const useWebsocketStore = create((set,get) => ({
         // Wait if the socket is still connecting
         if (socket.readyState === WebSocket.CONNECTING) {
             console.log("WebSocket is connecting, waiting to send...")
-            toast.info("Connecting, waiting to send...", { id: "ws_connecting" })
+            toast("Connecting, one moment...", { id: "ws_connecting" })
             await new Promise((resolve, reject) => {
                 const onOpen = () => {
                     socket.removeEventListener('open', onOpen);
